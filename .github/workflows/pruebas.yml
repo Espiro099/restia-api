@@ -1,0 +1,165 @@
+name: Pruebas de software
+
+# Act. 4.1: caja blanca (unitarias con cobertura de ramas), caja gris (Newman contra la API real en su
+# imagen de Docker y revisión de integridad en MongoDB) y rendimiento y esfuerzo (k6). Los reportes
+# quedan como artefacto "resultados-pruebas" de cada ejecución.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  caja-blanca:
+    name: Caja blanca (unitarias y cobertura)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: mongodb, bcmath, gd
+          coverage: xdebug
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: cp .env.example .env && php artisan key:generate
+      - name: Pruebas unitarias con cobertura de sentencias, ramas y caminos
+        run: |
+          mkdir -p resultados
+          XDEBUG_MODE=coverage vendor/bin/phpunit --testsuite Unit --path-coverage \
+            --coverage-text=resultados/cobertura.txt --coverage-html resultados/cobertura-html \
+            --log-junit resultados/unitarias.xml --testdox-text resultados/unitarias.txt
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo '## Caja blanca'
+            echo '```'
+            cat resultados/unitarias.txt
+            echo
+            grep -E 'Summary|Lines|Branches|Paths|Methods|Classes' resultados/cobertura.txt | head -6
+            grep -A3 -E 'App\\(Checks\\Totals|Support\\Floor|Support\\Throttle)$' resultados/cobertura.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resultados-caja-blanca
+          path: resultados/
+
+  integracion:
+    name: Caja gris, rendimiento y esfuerzo
+    runs-on: ubuntu-latest
+    env:
+      API: http://127.0.0.1:8080/api/v1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Arranca MongoDB
+        run: >-
+          docker run -d --name mongo --network host -e GLIBC_TUNABLES=glibc.pthread.rseq=1
+          -v ${{ github.workspace }}/tests:/pruebas:ro
+          mongo:8.3 --replSet rs-restia --port 27018 --bind_ip 127.0.0.1
+      - run: docker build -t restia-api .
+      - name: Contraseñas de prueba de un solo uso
+        run: |
+          ADMIN_PW="$(openssl rand -hex 16)"; DEMO_PW="$(openssl rand -hex 16)"
+          echo "::add-mask::$ADMIN_PW"; echo "::add-mask::$DEMO_PW"
+          echo "ADMIN_PW=$ADMIN_PW" >> "$GITHUB_ENV"; echo "DEMO_PW=$DEMO_PW" >> "$GITHUB_ENV"
+          echo "APP_KEY=base64:$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+      - name: Base de datos con la sucursal, el menú y el personal de prueba
+        run: |
+          cat > api.env <<EOF
+          APP_ENV=staging
+          APP_DEBUG=false
+          APP_KEY=$APP_KEY
+          LOG_CHANNEL=stderr
+          MONGODB_URI=mongodb://127.0.0.1:27018/?replicaSet=rs-restia
+          MONGODB_DATABASE=restia
+          RESTIA_FORCE_HTTPS=false
+          RESTIA_PAC=simulated
+          RESTIA_ADMIN_PASSWORD=$ADMIN_PW
+          RESTIA_DEMO_PASSWORD=$DEMO_PW
+          RESTIA_CHECK_BREACHED_PASSWORDS=false
+          EOF
+          run() { docker run --rm --network host --env-file api.env restia-api "$@"; }
+          for i in $(seq 1 10); do run php artisan restia:replica-init --port=27018 && break; sleep 3; done
+          run php artisan migrate --force
+          run php artisan restia:install --branch-code=CENTRO --branch-name="La Mesa Centro" --email=admin@demo.mx --name="Administración"
+          run php artisan restia:demo --staff
+          echo "CODE1=$(run php artisan restia:demo-mobile | tail -1 | tr -d '\r ')" >> "$GITHUB_ENV"
+          echo "CODE2=$(run php artisan restia:demo-mobile | tail -1 | tr -d '\r ')" >> "$GITHUB_ENV"
+          echo "CODE3=$(run php artisan restia:demo-mobile | tail -1 | tr -d '\r ')" >> "$GITHUB_ENV"
+      - name: Levanta la API
+        run: |
+          docker run -d --name api --network host --env-file api.env restia-api
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/up > /dev/null && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8080/up > /dev/null
+          mkdir -p resultados
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g newman@6 newman-reporter-htmlextra
+      - name: Caja gris con Newman (flujo de la app, datos malformados y tokens)
+        run: |
+          newman run postman/pruebas/caja-gris.postman_collection.json \
+            --env-var "baseUrl=$API" --env-var "enrollCode=$CODE1" \
+            --env-var "email=mesero@demo.mx" --env-var "password=$DEMO_PW" \
+            --export-environment resultados/newman-env.json \
+            -r cli,junit,htmlextra --reporter-junit-export resultados/newman.xml \
+            --reporter-htmlextra-export resultados/newman.html --reporter-htmlextra-title "Restia - Caja gris" \
+            --reporter-htmlextra-skipSensitiveData | tee resultados/newman.txt
+      - name: Vence un access token directamente en MongoDB y prueba que la API lo rechace
+        run: |
+          TOKEN_ID="$(jq -r '.values[] | select(.key=="expiringToken") | .value' resultados/newman-env.json | cut -d'|' -f1)"
+          docker exec mongo mongosh --quiet --port 27018 restia --eval \
+            "printjson(db.personal_access_tokens.updateOne({_id: ObjectId('$TOKEN_ID')}, {\$set: {expires_at: new Date(Date.now() - 60000)}}))"
+          newman run postman/pruebas/token-vencido.postman_collection.json -e resultados/newman-env.json \
+            --env-var "baseUrl=$API" -r cli,junit --reporter-junit-export resultados/newman-vencido.xml | tee resultados/newman-vencido.txt
+          jq '.values |= map(select(.key | test("Token|password|Credential") | not))' resultados/newman-env.json > env.tmp && mv env.tmp resultados/newman-env.json
+      - name: Integridad en MongoDB después de Newman
+        run: docker exec mongo mongosh --quiet --port 27018 restia /pruebas/integridad/integridad.js | tee resultados/integridad-newman.md
+
+      - uses: grafana/setup-k6-action@v1
+      - name: Rendimiento con k6 (20 meseros simultáneos, 2 min)
+        run: |
+          ( while true; do echo "$(date +%s) $(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' api)"; sleep 1; done ) > resultados/docker-stats-rendimiento.txt &
+          echo $! > stats.pid
+          k6 run tests/carga/rendimiento.js -e "BASE_URL=$API" -e "ENROLL_CODE=$CODE2" -e "EMAIL=gerente@demo.mx" -e "PASSWORD=$DEMO_PW" \
+            --out csv=resultados/rendimiento.csv | tee resultados/rendimiento.txt
+          kill "$(cat stats.pid)" || true
+      - name: Esfuerzo con k6 (pico de 1,000 peticiones, escalera hasta 800 req/s y recuperación)
+        run: |
+          ( while true; do echo "$(date +%s) $(docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' api)"; sleep 1; done ) > resultados/docker-stats-esfuerzo.txt &
+          echo $! > stats.pid
+          k6 run tests/carga/esfuerzo.js -e "BASE_URL=$API" -e "ENROLL_CODE=$CODE3" -e "EMAIL=gerente@demo.mx" -e "PASSWORD=$DEMO_PW" \
+            --out csv=resultados/esfuerzo.csv | tee resultados/esfuerzo.txt || true
+          kill "$(cat stats.pid)" || true
+          python3 tests/carga/analizar.py resultados/esfuerzo.csv resultados/docker-stats-esfuerzo.txt | tee resultados/esfuerzo-ventanas.md
+          python3 tests/carga/analizar.py resultados/rendimiento.csv resultados/docker-stats-rendimiento.txt > resultados/rendimiento-ventanas.md
+          gzip -f resultados/esfuerzo.csv resultados/rendimiento.csv
+      - name: La API sigue viva y la base íntegra después del esfuerzo
+        run: |
+          docker ps --filter name=api --format '{{.Names}} {{.Status}}' | tee resultados/despues-del-esfuerzo.txt
+          for i in 1 2 3 4 5; do curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" http://127.0.0.1:8080/up; done | tee -a resultados/despues-del-esfuerzo.txt
+          docker exec mongo mongosh --quiet --port 27018 restia /pruebas/integridad/integridad.js | tee resultados/integridad-carga.md
+          docker logs api 2>&1 | grep -ciE 'fatal|out of memory|segfault' | sed 's/^/errores fatales en el log: /' | tee -a resultados/despues-del-esfuerzo.txt || true
+      - name: Resumen
+        if: always()
+        run: |
+          {
+            echo '## Caja gris (Newman)'; echo '```'; grep -E 'executed|failed|│' resultados/newman.txt | tail -14; echo '```'
+            echo '## Integridad después de Newman'; cat resultados/integridad-newman.md || true
+            echo '## Rendimiento'; echo '```'; cat resultados/rendimiento.txt | tail -12; echo '```'
+            echo '## Esfuerzo por ventanas de 5 s'; cat resultados/esfuerzo-ventanas.md || true
+            echo '## Después del esfuerzo'; echo '```'; cat resultados/despues-del-esfuerzo.txt || true; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Registros de la API si algo falló
+        if: failure()
+        run: docker logs api 2>&1 | tail -100
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resultados-pruebas
+          path: resultados/
