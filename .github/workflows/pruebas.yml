@@ -120,11 +120,11 @@ jobs:
             -r cli,junit,htmlextra --reporter-junit-export resultados/newman.xml \
             --reporter-htmlextra-export resultados/newman.html --reporter-htmlextra-title "Restia - Caja gris" \
             --reporter-htmlextra-skipSensitiveData | tee resultados/newman.txt
-      - name: Vence un access token directamente en MongoDB y prueba que la API lo rechace
+      - name: Vence el access token y la gracia del refresh token en MongoDB y prueba que la API los rechace
         run: |
           TOKEN_ID="$(jq -r '.values[] | select(.key=="expiringToken") | .value' resultados/newman-env.json | cut -d'|' -f1)"
           docker exec mongo mongosh --quiet --port 27018 restia --eval \
-            "printjson(db.personal_access_tokens.updateOne({_id: ObjectId('$TOKEN_ID')}, {\$set: {expires_at: new Date(Date.now() - 60000)}}))"
+            "printjson(db.personal_access_tokens.updateOne({_id: ObjectId('$TOKEN_ID')}, {\$set: {expires_at: new Date(Date.now() - 60000)}})); printjson(db.auth_sessions.updateMany({previous_valid_until: {\$exists: true}}, {\$set: {previous_valid_until: new Date(Date.now() - 60000)}}))"
           newman run postman/pruebas/token-vencido.postman_collection.json -e resultados/newman-env.json \
             --env-var "baseUrl=$API" -r cli,junit --reporter-junit-export resultados/newman-vencido.xml | tee resultados/newman-vencido.txt
           jq '.values |= map(select(.key | test("Token|password|Credential") | not))' resultados/newman-env.json > env.tmp && mv env.tmp resultados/newman-env.json

@@ -127,6 +127,12 @@ class FloorTest extends TestCase
         }
     }
 
+    public function test_version_etag_entre_comillas(): void
+    {
+        $this->assertSame('"8"', Floor::versionEtag(8));
+        $this->assertSame(8, Floor::ifMatch($this->request(['If-Match' => Floor::versionEtag(8)])));
+    }
+
     public function test_etag_sin_if_none_match_responde_200(): void
     {
         $response = Floor::withEtag($this->request([]), ['a' => 1], etag: '"abc"');

@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Restia - Token vencido (Act. 4.1)",
-    "description": "Se ejecuta después de mover expires_at al pasado directamente en MongoDB.",
+    "description": "Se ejecuta después de mover al pasado, directamente en MongoDB, el vencimiento del access token y la gracia del refresh token anterior.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -56,6 +56,51 @@
                   "  pm.expect(JSON.stringify(pm.response.json())).to.not.match(/Stack trace|vendor\\/laravel|Exception in/);",
                   "});",
                   "pm.test('responde en menos de 2 s', () => pm.expect(pm.response.responseTime).to.be.below(2000));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reusar el refresh token rotado después de la gracia",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/mobile/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "mobile",
+                "refresh"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"deviceUuid\": \"{{deviceUuid}}\",\n  \"refreshToken\": \"{{oldRefreshToken}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('se rechaza con 401', () => pm.response.to.have.status(401));"
                 ]
               }
             }

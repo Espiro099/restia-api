@@ -214,8 +214,11 @@ pm.collectionVariables.set('oldAccessToken', pm.collectionVariables.get('accessT
 pm.collectionVariables.set('accessToken', d.accessToken);
 pm.collectionVariables.set('refreshToken', d.refreshToken);
 """),
-    req('Reusar el refresh token ya rotado', 'POST', '/auth/mobile/refresh', {'deviceUuid': '{{deviceUuid}}', 'refreshToken': '{{oldRefreshToken}}'}, auth=NOAUTH, tests="""
-pm.test('se rechaza con 401 (detección de reúso)', () => pm.response.to.have.status(401));
+    req('Reusar el refresh token rotado dentro de la gracia de 60 s', 'POST', '/auth/mobile/refresh', {'deviceUuid': '{{deviceUuid}}', 'refreshToken': '{{oldRefreshToken}}'}, auth=NOAUTH, tests="""
+// Diseño: si la respuesta de la rotación se pierde en la red móvil, la app puede repetir con el token anterior
+// durante 60 s (restia.auth.rotation_grace_seconds). Fuera de esa ventana se rechaza (colección token-vencido).
+pm.test('se acepta dentro de la ventana de gracia', () => pm.response.to.have.status(200));
+pm.collectionVariables.set('accessToken', pm.response.json().data.accessToken);
 """),
     req('Cierra la sesión', 'POST', '/auth/logout', {}, tests="""
 pm.test('2xx', () => pm.expect(pm.response.code).to.be.oneOf([200, 204]));
@@ -226,8 +229,15 @@ pm.test('2xx', () => pm.expect(pm.response.code).to.be.oneOf([200, 204]));
         auth=NOAUTH, tests="""
 pm.test('201 Created', () => pm.response.to.have.status(201));
 const d = pm.response.json().data;
+pm.collectionVariables.set('refreshToken', d.refreshToken);
+"""),
+    req('Rota el refresh token de la segunda sesión', 'POST', '/auth/mobile/refresh', {'deviceUuid': '{{deviceUuid}}', 'refreshToken': '{{refreshToken}}'}, auth=NOAUTH, tests="""
+pm.test('200 OK', () => pm.response.to.have.status(200));
+const d = pm.response.json().data;
 pm.collectionVariables.set('accessToken', d.accessToken);
 pm.environment.set('expiringToken', d.accessToken);
+pm.environment.set('oldRefreshToken', pm.collectionVariables.get('refreshToken'));
+pm.environment.set('deviceUuid', pm.collectionVariables.get('deviceUuid'));
 pm.environment.set('branchId', pm.collectionVariables.get('branchId'));
 """),
     req('El token nuevo funciona antes de vencer', 'GET', B + '/tables', tests="pm.test('200 OK', () => pm.response.to.have.status(200));"),
@@ -254,10 +264,13 @@ main = collection(
 
 vencido = collection(
     'Restia - Token vencido (Act. 4.1)',
-    'Se ejecuta después de mover expires_at al pasado directamente en MongoDB.',
+    'Se ejecuta después de mover al pasado, directamente en MongoDB, el vencimiento del access token y la gracia del refresh token anterior.',
     [('Token vencido', [req('Usar un access token vencido', 'GET', '/branches/{{branchId}}/tables',
                             auth={'type': 'bearer', 'bearer': [{'key': 'token', 'value': '{{expiringToken}}', 'type': 'string'}]},
-                            tests=error(401))])],
+                            tests=error(401)),
+                        req('Reusar el refresh token rotado después de la gracia', 'POST', '/auth/mobile/refresh',
+                            {'deviceUuid': '{{deviceUuid}}', 'refreshToken': '{{oldRefreshToken}}'}, auth=NOAUTH,
+                            tests="pm.test('se rechaza con 401', () => pm.response.to.have.status(401));")])],
     [])
 
 os.makedirs(OUT, exist_ok=True)

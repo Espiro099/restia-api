@@ -1981,7 +1981,7 @@
           ]
         },
         {
-          "name": "Reusar el refresh token ya rotado",
+          "name": "Reusar el refresh token rotado dentro de la gracia de 60 s",
           "request": {
             "method": "POST",
             "header": [
@@ -2019,7 +2019,10 @@
               "script": {
                 "type": "text/javascript",
                 "exec": [
-                  "pm.test('se rechaza con 401 (detección de reúso)', () => pm.response.to.have.status(401));"
+                  "// Diseño: si la respuesta de la rotación se pierde en la red móvil, la app puede repetir con el token anterior",
+                  "// durante 60 s (restia.auth.rotation_grace_seconds). Fuera de esa ventana se rechaza (colección token-vencido).",
+                  "pm.test('se acepta dentro de la ventana de gracia', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('accessToken', pm.response.json().data.accessToken);"
                 ]
               }
             }
@@ -2170,8 +2173,57 @@
                 "exec": [
                   "pm.test('201 Created', () => pm.response.to.have.status(201));",
                   "const d = pm.response.json().data;",
+                  "pm.collectionVariables.set('refreshToken', d.refreshToken);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rota el refresh token de la segunda sesión",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/mobile/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "mobile",
+                "refresh"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"deviceUuid\": \"{{deviceUuid}}\",\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "const d = pm.response.json().data;",
                   "pm.collectionVariables.set('accessToken', d.accessToken);",
                   "pm.environment.set('expiringToken', d.accessToken);",
+                  "pm.environment.set('oldRefreshToken', pm.collectionVariables.get('refreshToken'));",
+                  "pm.environment.set('deviceUuid', pm.collectionVariables.get('deviceUuid'));",
                   "pm.environment.set('branchId', pm.collectionVariables.get('branchId'));"
                 ]
               }
