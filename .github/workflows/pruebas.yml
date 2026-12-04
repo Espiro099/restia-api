@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    # bash con pipefail: un fallo de newman o k6 no se pierde en el `| tee`.
+    shell: bash
+
 jobs:
   caja-blanca:
     name: Caja blanca (unitarias y cobertura)
@@ -66,7 +71,8 @@ jobs:
           ADMIN_PW="$(openssl rand -hex 16)"; DEMO_PW="$(openssl rand -hex 16)"
           echo "::add-mask::$ADMIN_PW"; echo "::add-mask::$DEMO_PW"
           echo "ADMIN_PW=$ADMIN_PW" >> "$GITHUB_ENV"; echo "DEMO_PW=$DEMO_PW" >> "$GITHUB_ENV"
-          echo "APP_KEY=base64:$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+          APP_KEY="base64:$(openssl rand -base64 32)"; echo "::add-mask::$APP_KEY"
+          echo "APP_KEY=$APP_KEY" >> "$GITHUB_ENV"
       - name: Base de datos con la sucursal, el menú y el personal de prueba
         run: |
           cat > api.env <<EOF
@@ -81,6 +87,10 @@ jobs:
           RESTIA_ADMIN_PASSWORD=$ADMIN_PW
           RESTIA_DEMO_PASSWORD=$DEMO_PW
           RESTIA_CHECK_BREACHED_PASSWORDS=false
+          CACHE_STORE=file
+          SESSION_DRIVER=file
+          QUEUE_CONNECTION=sync
+          MAIL_MAILER=log
           EOF
           run() { docker run --rm --network host --env-file api.env restia-api "$@"; }
           for i in $(seq 1 10); do run php artisan restia:replica-init --port=27018 && break; sleep 3; done
